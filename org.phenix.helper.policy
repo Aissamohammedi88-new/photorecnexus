@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>Phénix</vendor>
+  <action id="org.phenix.helper">
+    <description>Run Phénix disk recovery and system restore operations</description>
+    <description xml:lang="fr">Exécuter les opérations de récupération et de restauration de Phénix</description>
+    <message>Authentication is required to access disks and system snapshots</message>
+    <message xml:lang="fr">Une authentification est nécessaire pour accéder aux disques et aux points de restauration</message>
+    <icon_name>phenix</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+    <annotate key="org.freedesktop.policykit.exec.path">/usr/libexec/phenix/phenix-helper</annotate>
+  </action>
+</policyconfig>

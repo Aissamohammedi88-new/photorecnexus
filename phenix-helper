@@ -1,0 +1,393 @@
+#!/usr/bin/env python3
+"""Phénix — assistant privilégié.
+
+Exécuté en root via pkexec. N'accepte qu'une liste fermée d'actions, valide
+chaque argument et n'invoque jamais de shell. Protocole : chaque ligne écrite
+sur stdout est un objet JSON {"type": "log"|"result", ...}.
+"""
+import json
+import os
+import re
+import signal
+import stat
+import subprocess
+import sys
+
+PIDFILE = "/run/phenix-photorec.pid"
+DEVICE_RE = re.compile(r"^/dev/(?:[A-Za-z0-9_\-]+|mapper/[A-Za-z0-9_\-]+)$")
+SNAPSHOT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2}$")
+FORBIDDEN_ROOTS = ("/proc", "/sys", "/dev", "/run", "/etc", "/usr", "/boot",
+                   "/bin", "/sbin", "/lib", "/lib64", "/var/lib", "/snap")
+SEARCH_PATHS = ("/usr/sbin", "/usr/bin", "/sbin", "/bin", "/usr/local/sbin", "/usr/local/bin")
+
+FAMILIES = {
+    "all": [],
+    "photos": ["jpg", "png", "gif", "tif", "bmp", "raf", "orf", "rw2", "x3f", "mrw", "psd", "riff"],
+    "documents": ["pdf", "doc", "zip", "txt"],
+    "media": ["mov", "mp3", "mkv", "riff", "flac", "ogg", "mpg"],
+}
+FREESPACE_FS = {"ext2", "ext3", "ext4", "vfat", "fat", "fat16", "fat32", "ntfs", "exfat"}
+
+
+class HelperError(Exception):
+    pass
+
+
+def emit(kind, **payload):
+    payload["type"] = kind
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def find_tool(name):
+    for d in SEARCH_PATHS:
+        p = os.path.join(d, name)
+        if os.path.isfile(p) and os.access(p, os.X_OK):
+            return p
+    raise HelperError(f"Outil introuvable : {name}. Installez-le avec apt.")
+
+
+# ---------- validation ----------
+
+def validate_device(path, is_block=None):
+    if not isinstance(path, str) or not DEVICE_RE.match(path):
+        raise HelperError("Chemin de périphérique invalide.")
+    real = os.path.realpath(path)
+    if is_block is None:
+        def is_block(p):
+            return stat.S_ISBLK(os.stat(p).st_mode)
+    try:
+        ok = is_block(real)
+    except FileNotFoundError:
+        raise HelperError("Périphérique introuvable.")
+    if not ok:
+        raise HelperError("Ce chemin n'est pas un périphérique de stockage.")
+    return real
+
+
+def validate_output_dir(path, uid, stat_fn=os.stat):
+    if not isinstance(path, str) or not os.path.isabs(path):
+        raise HelperError("Le dossier de destination doit être un chemin absolu.")
+    norm = os.path.normpath(path)
+    if norm != path.rstrip("/") and norm != path:
+        raise HelperError("Chemin de destination non normalisé.")
+    if norm == "/" or any(norm == r or norm.startswith(r + "/") for r in FORBIDDEN_ROOTS):
+        raise HelperError("Ce dossier système ne peut pas recevoir de fichiers récupérés.")
+    try:
+        st = stat_fn(norm)
+    except FileNotFoundError:
+        raise HelperError("Le dossier de destination n'existe pas.")
+    if not stat.S_ISDIR(st.st_mode):
+        raise HelperError("La destination n'est pas un dossier.")
+    if st.st_uid != uid:
+        raise HelperError("Le dossier de destination doit vous appartenir.")
+    return norm
+
+
+def validate_snapshot(name):
+    if not isinstance(name, str) or not SNAPSHOT_RE.match(name):
+        raise HelperError("Nom de point de restauration invalide.")
+    return name
+
+
+def validate_comment(text):
+    if not isinstance(text, str) or len(text) > 120:
+        raise HelperError("Description trop longue (120 caractères maximum).")
+    if any(ord(c) < 32 for c in text):
+        raise HelperError("Description invalide.")
+    return text.strip()
+
+
+def invoking_uid(env=os.environ):
+    for key in ("PKEXEC_UID", "SUDO_UID"):
+        if env.get(key, "").isdigit():
+            return int(env[key])
+    return os.getuid()
+
+
+# ---------- photorec ----------
+
+def photorec_command(device, outdir, mode, family, fstype=""):
+    if mode not in ("freespace", "wholespace"):
+        raise HelperError("Mode de recherche inconnu.")
+    if family not in FAMILIES:
+        raise HelperError("Famille de fichiers inconnue.")
+    if mode == "freespace" and fstype.lower() not in FREESPACE_FS:
+        raise HelperError("Le mode « fichiers supprimés » exige une partition ext4, FAT ou NTFS.")
+    tokens = ["partition_none", "fileopt", "everything"]
+    if FAMILIES[family]:
+        tokens.append("disable")
+        for ext in dict.fromkeys(FAMILIES[family]):
+            tokens += [ext, "enable"]
+    else:
+        tokens.append("enable")
+    tokens += [mode, "search"]
+    return ["/log", "/d", os.path.join(outdir, "recup_dir"), "/cmd", device, ",".join(tokens)]
+
+
+def chown_tree(root, uid, gid):
+    for base, dirs, files in os.walk(root):
+        for n in dirs + files:
+            try:
+                os.lchown(os.path.join(base, n), uid, gid)
+            except OSError:
+                pass
+    try:
+        os.lchown(root, uid, gid)
+    except OSError:
+        pass
+
+
+def action_photorec(args):
+    if len(args) != 5:
+        raise HelperError("Arguments attendus : périphérique dossier mode famille système_de_fichiers")
+    device = validate_device(args[0])
+    uid = invoking_uid()
+    outdir = validate_output_dir(args[1], uid)
+    cmd = [find_tool("photorec")] + photorec_command(device, outdir, args[2], args[3], args[4])
+    gid = os.stat(outdir).st_gid
+    env = dict(os.environ, TERM="dumb")
+    proc = subprocess.Popen(cmd, cwd=outdir, stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=env)
+    with open(PIDFILE, "w") as f:
+        f.write(str(proc.pid))
+    emit("log", text=f"PhotoRec démarré (pid {proc.pid}) sur {device}")
+
+    def forward(signum, _frame):
+        proc.send_signal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, forward)
+    signal.signal(signal.SIGINT, forward)
+    code = proc.wait()
+    try:
+        os.unlink(PIDFILE)
+    except FileNotFoundError:
+        pass
+    chown_tree(outdir, uid, gid)
+    summary = parse_photorec_log(os.path.join(outdir, "photorec.log"))
+    return {"exitCode": code, "summary": summary}
+
+
+def parse_photorec_log(path):
+    try:
+        with open(path, errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return {}
+    total = re.search(r"Total: (\d+) files found", text)
+    per = re.findall(r"^(\w+): (\d+)/(\d+) recovered$", text, re.M)
+    return {
+        "total": int(total.group(1)) if total else None,
+        "types": [{"ext": e, "recovered": int(a), "found": int(b)} for e, a, b in per],
+        "normalExit": "PhotoRec exited normally" in text,
+    }
+
+
+def action_photorec_stop(_args):
+    try:
+        with open(PIDFILE) as f:
+            pid = int(f.read().strip())
+    except (OSError, ValueError):
+        return {"stopped": False}
+    try:
+        with open(f"/proc/{pid}/comm") as f:
+            comm = f.read().strip()
+    except OSError:
+        return {"stopped": False}
+    if not comm.startswith("photorec"):
+        raise HelperError("Le processus enregistré n'est pas PhotoRec.")
+    os.kill(pid, signal.SIGTERM)
+    return {"stopped": True}
+
+
+# ---------- SMART ----------
+
+def _raw(attr):
+    raw = attr.get("raw", {})
+    return raw.get("value", 0) if isinstance(raw, dict) else 0
+
+
+def smart_verdict(data):
+    """Retourne {"level": "ok"|"warning"|"critical"|"unknown", "reasons": [...]}."""
+    reasons, level = [], "ok"
+
+    def bump(new, why):
+        nonlocal level
+        order = {"ok": 0, "warning": 1, "critical": 2}
+        if order[new] > order[level]:
+            level = new
+        reasons.append(why)
+
+    status = data.get("smart_status", {})
+    if "passed" not in status:
+        return {"level": "unknown", "reasons": ["Ce disque ne fournit pas de données SMART."]}
+    if not status.get("passed"):
+        bump("critical", "Le disque signale lui-même une défaillance imminente (SMART FAILED).")
+
+    attrs = {a.get("id"): a for a in data.get("ata_smart_attributes", {}).get("table", [])}
+    for a in attrs.values():
+        if a.get("when_failed") not in (None, "", "-"):
+            bump("critical", f"Attribut « {a.get('name')} » sous le seuil du fabricant.")
+    labels = {5: "secteurs réalloués", 187: "erreurs non corrigibles signalées",
+              197: "secteurs en attente de réallocation", 198: "secteurs non corrigibles hors ligne"}
+    for aid, label in labels.items():
+        if aid in attrs and _raw(attrs[aid]) > 0:
+            bump("warning", f"{_raw(attrs[aid])} {label}.")
+
+    nv = data.get("nvme_smart_health_information_log")
+    if nv:
+        if nv.get("critical_warning", 0):
+            bump("critical", "Le SSD NVMe émet un avertissement critique.")
+        if nv.get("media_errors", 0) > 0:
+            bump("warning", f"{nv['media_errors']} erreurs de support NVMe.")
+        used = nv.get("percentage_used", 0)
+        if used >= 100:
+            bump("critical", f"Endurance du SSD épuisée ({used} %).")
+        elif used >= 90:
+            bump("warning", f"Endurance du SSD presque épuisée ({used} %).")
+        spare = nv.get("available_spare")
+        thr = nv.get("available_spare_threshold")
+        if spare is not None and thr is not None and spare <= thr:
+            bump("critical", "Réserve de cellules du SSD sous le seuil.")
+
+    temp = data.get("temperature", {}).get("current")
+    if isinstance(temp, (int, float)):
+        if temp >= 70:
+            bump("critical", f"Température très élevée : {temp} °C.")
+        elif temp >= 60:
+            bump("warning", f"Température élevée : {temp} °C.")
+    if not reasons:
+        reasons.append("Aucun signe d'usure ou de panne détecté.")
+    return {"level": level, "reasons": reasons}
+
+
+def action_smart(args):
+    if len(args) != 1:
+        raise HelperError("Argument attendu : périphérique")
+    device = validate_device(args[0])
+    proc = subprocess.run([find_tool("smartctl"), "-j", "-a", device],
+                          capture_output=True, text=True, timeout=120)
+    # Bits 0-1 du code retour : erreur de commande / ouverture impossible.
+    if proc.returncode & 0b11:
+        try:
+            msgs = json.loads(proc.stdout).get("smartctl", {}).get("messages", [])
+            detail = "; ".join(m.get("string", "") for m in msgs)
+        except ValueError:
+            detail = proc.stderr.strip()
+        raise HelperError(f"smartctl n'a pas pu lire ce disque. {detail}".strip())
+    data = json.loads(proc.stdout)
+    data["phenix"] = smart_verdict(data)
+    return data
+
+
+# ---------- Timeshift ----------
+
+def parse_timeshift_list(text):
+    info = {"snapshots": []}
+    keys = {"Device": "device", "UUID": "uuid", "Path": "path", "Mode": "mode", "Status": "status"}
+    in_table = False
+    for line in text.splitlines():
+        m = re.match(r"^(Device|UUID|Path|Mode|Status)\s*:\s*(.*)$", line)
+        if m:
+            info[keys[m.group(1)]] = m.group(2).strip()
+            continue
+        m = re.match(r"^(\d+) snapshots?, (.+) free", line.strip())
+        if m:
+            info["count"] = int(m.group(1))
+            info["free"] = m.group(2).strip()
+            continue
+        if line.startswith("---"):
+            in_table = True
+            continue
+        if in_table:
+            m = re.match(r"^\s*(\d+)\s+>\s+(\d{4}-\d{2}-\d{2}_\d{2}-\d{2}-\d{2})\s*([OBHDWM]*)\s*(.*)$", line)
+            if m:
+                info["snapshots"].append({
+                    "num": int(m.group(1)), "name": m.group(2),
+                    "tags": list(m.group(3)), "description": m.group(4).strip(),
+                })
+    return info
+
+
+def run_streaming(cmd):
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            stdin=subprocess.DEVNULL, text=True, errors="replace")
+    lines = []
+    for line in proc.stdout:
+        line = line.rstrip()
+        if line:
+            lines.append(line)
+            emit("log", text=line)
+    return proc.wait(), lines
+
+
+def action_timeshift_list(_args):
+    proc = subprocess.run([find_tool("timeshift"), "--list", "--scripted"],
+                          capture_output=True, text=True, timeout=120)
+    info = parse_timeshift_list(proc.stdout)
+    info["configured"] = os.path.exists("/etc/timeshift/timeshift.json")
+    if proc.returncode != 0 and not info["snapshots"]:
+        info["message"] = (proc.stdout + proc.stderr).strip().splitlines()[-1:] or [""]
+        info["message"] = info["message"][0]
+    return info
+
+
+def action_timeshift_create(args):
+    comment = validate_comment(args[0] if args else "")
+    cmd = [find_tool("timeshift"), "--create", "--scripted", "--tags", "O"]
+    if comment:
+        cmd += ["--comments", comment]
+    code, _ = run_streaming(cmd)
+    if code != 0:
+        raise HelperError("Timeshift n'a pas pu créer le point de restauration.")
+    return {"created": True}
+
+
+def action_timeshift_delete(args):
+    name = validate_snapshot(args[0] if args else "")
+    code, _ = run_streaming([find_tool("timeshift"), "--delete", "--snapshot", name, "--scripted"])
+    if code != 0:
+        raise HelperError("Timeshift n'a pas pu supprimer ce point de restauration.")
+    return {"deleted": name}
+
+
+def action_timeshift_restore(args):
+    name = validate_snapshot(args[0] if args else "")
+    code, _ = run_streaming([find_tool("timeshift"), "--restore", "--snapshot", name,
+                             "--scripted", "--yes"])
+    if code != 0:
+        raise HelperError("La restauration a échoué. Votre système n'a pas été modifié si Timeshift s'est arrêté avant la copie.")
+    return {"restored": name, "rebootRequired": True}
+
+
+ACTIONS = {
+    "smart": action_smart,
+    "photorec": action_photorec,
+    "photorec-stop": action_photorec_stop,
+    "timeshift-list": action_timeshift_list,
+    "timeshift-create": action_timeshift_create,
+    "timeshift-delete": action_timeshift_delete,
+    "timeshift-restore": action_timeshift_restore,
+}
+
+
+def main(argv):
+    if len(argv) < 2 or argv[1] not in ACTIONS:
+        emit("result", ok=False, error="Action inconnue.")
+        return 2
+    if os.geteuid() != 0:
+        emit("result", ok=False, error="L'assistant doit être lancé via pkexec.")
+        return 3
+    try:
+        data = ACTIONS[argv[1]](argv[2:])
+        emit("result", ok=True, data=data)
+        return 0
+    except HelperError as e:
+        emit("result", ok=False, error=str(e))
+        return 1
+    except subprocess.TimeoutExpired:
+        emit("result", ok=False, error="L'opération a dépassé le délai maximal.")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
